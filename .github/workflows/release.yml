@@ -156,7 +156,7 @@ jobs:
       - name: Upload macOS packages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$RELEASE_TAG" build/*.dmg build/*.blockmap --clobber
+        run: gh release upload "$RELEASE_TAG" build/*.dmg --clobber
 
   Linux:
     name: Linux
@@ -193,7 +193,10 @@ jobs:
       - name: Upload Linux packages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$RELEASE_TAG" build/* --clobber
+        run: |
+          find build -maxdepth 1 -type f -print0 | while IFS= read -r -d '' file; do
+            gh release upload "$RELEASE_TAG" "$file" --clobber
+          done
 
   Publish:
     name: Publish release
