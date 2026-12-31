@@ -4,34 +4,45 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build, for example v1.0.0'
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 env:
   IS_CI: 'true'
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   Draft:
+    name: Prepare release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Validate WT Music tag and prepare a draft
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Validate WT Music tag and prepare release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           node - <<'NODE'
           const { owner, repo } = require('./src/common/releaseRepo.json')
           const { version } = require('./package.json')
-          if (process.env.GITHUB_REPOSITORY !== owner + '/' + repo ||
-              process.env.GITHUB_REF_NAME !== 'v' + version ||
+          const expectedTag = `v${version}`
+          if (process.env.GITHUB_REPOSITORY !== `${owner}/${repo}` ||
+              process.env.RELEASE_TAG !== expectedTag ||
               !/^\d+\.\d+\.\d+$/.test(version)) process.exit(1)
           NODE
-          if gh release view "$GITHUB_REF_NAME" --json isDraft > "$RUNNER_TEMP/release.json"; then
-            jq -e '.isDraft == true' "$RUNNER_TEMP/release.json"
-            test "$(gh release view "$GITHUB_REF_NAME" --json targetCommitish -q .targetCommitish)" = "$GITHUB_SHA"
+          if gh release view "$RELEASE_TAG" --json targetCommitish > "$RUNNER_TEMP/release.json"; then
+            test "$(jq -r '.targetCommitish' "$RUNNER_TEMP/release.json")" = "$(git rev-parse HEAD)"
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --target "$GITHUB_SHA" --title "WT Music $GITHUB_REF_NAME" --notes-file publish/changeLog.md
+            gh release create "$RELEASE_TAG" --verify-tag --draft --target "$(git rev-parse HEAD)" --title "WT Music $RELEASE_TAG" --notes-file publish/changeLog.md
           fi
 
   Windows:
@@ -41,55 +52,50 @@ jobs:
     steps:
       - name: Check out git repository
         uses: actions/checkout@v6
+        with:
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Get npm cache directory
         shell: pwsh
         run: echo "NPM_CACHE=$(npm config get cache)" >> $env:GITHUB_ENV
 
-      - name: Show Env
-        run: echo "${{ env.NPM_CACHE }}"
-
       - name: Setup Node Env
-        env:
-          NPM_CACHE: ${{ env.NPM_CACHE }}
         uses: ./.github/actions/setup
 
       - name: Build src code
-        run: |
-          git status --porcelain
-          npm run build
+        run: npm run build
 
-      - name: Release package
+      - name: Build Windows packages
         run: |
-          npm run publish:win:7z:x64
-          npm run publish:win:7z:arm64
-          npm run publish:win:setup:arm64
-          npm run publish:win:setup:x64
+          node build-config/build-pack.js target=win arch=x64 type=green publish=never
+          node build-config/build-pack.js target=win arch=arm64 type=green publish=never
+          node build-config/build-pack.js target=win arch=x64 type=setup publish=never
+          node build-config/build-pack.js target=win arch=arm64 type=setup publish=never
+
+      - name: Upload Windows packages
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BT_TOKEN: ${{ secrets.BT_TOKEN }}
-
-      - name: Generate file MD5
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
         run: |
-          cd build
-          Get-FileHash *.exe,*.7z -Algorithm MD5 | Format-List
-
+          Get-ChildItem build -File |
+            Where-Object { $_.Extension -in @('.exe', '.7z', '.blockmap') } |
+            ForEach-Object { gh release upload "$env:RELEASE_TAG" $_.FullName --clobber }
 
   Windows_7:
-    name: Windows_7
+    name: Windows 7
     runs-on: windows-latest
     needs: Draft
     steps:
       - name: Check out git repository
         uses: actions/checkout@v6
+        with:
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Get npm cache directory
         shell: pwsh
         run: echo "NPM_CACHE=$(npm config get cache)" >> $env:GITHUB_ENV
 
       - name: Setup Node Env
-        env:
-          NPM_CACHE: ${{ env.NPM_CACHE }}
         uses: ./.github/actions/setup
 
       - name: Prepare win7 undici env
@@ -100,62 +106,57 @@ jobs:
       - name: Build src code
         env:
           BUILD_WIN7: true
-        run: |
-          git status --porcelain
-          npm run build
+        run: npm run build
 
       - name: Prepare win7 electron env
         run: |
           npm install electron@22 better-sqlite3@12
           pip.exe install setuptools
 
-      - name: Release win7 package
+      - name: Build Windows 7 packages
         run: |
-          npm run publish:win7:setup:x64
-          npm run publish:win7:7z:x64
-          npm run publish:win7:7z:x86
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BT_TOKEN: ${{ secrets.BT_TOKEN }}
+          node build-config/build-pack.js target=win arch=x64 type=win7_setup publish=never
+          node build-config/build-pack.js target=win arch=x64 type=win7_green publish=never
+          node build-config/build-pack.js target=win arch=x86 type=win7_green publish=never
 
-      - name: Generate file MD5
+      - name: Upload Windows 7 packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
         run: |
-          cd build
-          Get-FileHash *.exe,*.7z -Algorithm MD5 | Format-List
+          Get-ChildItem build -File |
+            Where-Object { $_.Extension -in @('.exe', '.7z', '.blockmap') } |
+            ForEach-Object { gh release upload "$env:RELEASE_TAG" $_.FullName --clobber }
 
   Mac:
-    name: Mac
+    name: macOS
     runs-on: macos-latest
     needs: Draft
     steps:
       - name: Check out git repository
         uses: actions/checkout@v6
+        with:
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Get npm cache directory
         shell: bash
-        run: echo "NPM_CACHE=$(npm config get cache)" >> $GITHUB_ENV
+        run: echo "NPM_CACHE=$(npm config get cache)" >> "$GITHUB_ENV"
 
-      - name: Show Env
-        run: echo "${{ env.NPM_CACHE }}"
       - name: Setup Node Env
-        env:
-          NPM_CACHE: ${{ env.NPM_CACHE }}
         uses: ./.github/actions/setup
 
       - name: Build src code
-        run: |
-          git status --porcelain
-          npm run build
+        run: npm run build
 
-      - name: Build macOS disk images and upload to draft
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build macOS disk images
         run: |
           node build-config/build-pack.js target=mac arch=x64 type=dmg publish=never
           node build-config/build-pack.js target=mac arch=arm64 type=dmg publish=never
-          test -f "build/WT Music-${GITHUB_REF_NAME#v}-arm64.dmg"
-          test -f "build/WT Music-${GITHUB_REF_NAME#v}-x64.dmg"
-          gh release upload "$GITHUB_REF_NAME" build/*.dmg --clobber
+
+      - name: Upload macOS packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" build/*.dmg build/*.blockmap --clobber
 
   Linux:
     name: Linux
@@ -167,36 +168,39 @@ jobs:
 
       - name: Check out git repository
         uses: actions/checkout@v6
+        with:
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Get npm cache directory
         shell: bash
-        run: echo "NPM_CACHE=$(npm config get cache)" >> $GITHUB_ENV
+        run: echo "NPM_CACHE=$(npm config get cache)" >> "$GITHUB_ENV"
 
-      - name: Show Env
-        run: echo "${{ env.NPM_CACHE }}"
       - name: Setup Node Env
-        env:
-          NPM_CACHE: ${{ env.NPM_CACHE }}
         uses: ./.github/actions/setup
 
       - name: Build src code
-        run: |
-          git status --porcelain
-          npm run build
+        run: npm run build
 
-      - name: Release package
+      - name: Build Linux packages
         run: |
-          npm run publish:linux:deb:amd64
-          npm run publish:linux:deb:arm64
-          npm run publish:linux:deb:armv7l
-          npm run publish:linux:appImage
-          npm run publish:linux:rpm
-          npm run publish:linux:pacman
+          node build-config/build-pack.js target=linux arch=x64 type=deb publish=never
+          node build-config/build-pack.js target=linux arch=arm64 type=deb publish=never
+          node build-config/build-pack.js target=linux arch=armv7l type=deb publish=never
+          node build-config/build-pack.js target=linux arch=x64 type=appImage publish=never
+          node build-config/build-pack.js target=linux arch=x64 type=rpm publish=never
+          node build-config/build-pack.js target=linux arch=x64 type=pacman publish=never
+
+      - name: Upload Linux packages
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BT_TOKEN: ${{ secrets.BT_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" build/* --clobber
 
-      - name: Generate file MD5
-        run: |
-          cd build
-          md5sum *.deb *.rpm *.pacman *.AppImage
+  Publish:
+    name: Publish release
+    runs-on: ubuntu-latest
+    needs: [Windows, Windows_7, Mac, Linux]
+    steps:
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "$RELEASE_TAG" --draft=false --latest
