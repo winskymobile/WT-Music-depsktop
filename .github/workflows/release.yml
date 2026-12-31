@@ -1,209 +1,174 @@
-name: Build
+name: Build and release
 
 on:
   push:
-    tags:
-      - 'v*.*.*'
+    tags: ['v*.*.*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build, for example v1.0.0'
+        description: Existing release tag (e.g. v1.0.0)
         required: true
         type: string
+      mac_runner:
+        description: macOS runner for both builds if native runners are busy
+        type: choice
+        default: native
+        options: [native, macos-26-intel, macos-15-intel, macos-26, macos-15]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   IS_CI: 'true'
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  GH_REPO: ${{ github.repository }}
 
 jobs:
-  Draft:
-    name: Prepare release
+  prepare:
+    name: Verify release tag
     runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
     steps:
+      - run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
       - uses: actions/checkout@v6
         with:
-          ref: ${{ env.RELEASE_TAG }}
-
-      - name: Validate WT Music tag and prepare release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - id: tag
         run: |
           node - <<'NODE'
           const { owner, repo } = require('./src/common/releaseRepo.json')
           const { version } = require('./package.json')
-          const expectedTag = `v${version}`
-          if (process.env.GITHUB_REPOSITORY !== `${owner}/${repo}` ||
-              process.env.RELEASE_TAG !== expectedTag ||
-              !/^\d+\.\d+\.\d+$/.test(version)) process.exit(1)
+          if (process.env.GH_REPO !== owner + '/' + repo || process.env.RELEASE_TAG !== 'v' + version) {
+            throw new Error('Repository or version does not match the release tag')
+          }
           NODE
-          if gh release view "$RELEASE_TAG" --json targetCommitish > "$RUNNER_TEMP/release.json"; then
-            test "$(jq -r '.targetCommitish' "$RUNNER_TEMP/release.json")" = "$(git rev-parse HEAD)"
-          else
-            gh release create "$RELEASE_TAG" --verify-tag --draft --target "$(git rev-parse HEAD)" --title "WT Music $RELEASE_TAG" --notes-file publish/changeLog.md
-          fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  Windows:
-    name: Windows
-    runs-on: windows-latest
-    needs: Draft
+  build:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: Windows
+            runner: windows-latest
+          - target: Windows-7
+            runner: windows-latest
+          - target: Linux
+            runner: ubuntu-latest
+          - target: macOS-x64
+            runner: macos-26-intel
+            arch: x64
+          - target: macOS-arm64
+            runner: macos-26
+            arch: arm64
+    runs-on: ${{ matrix.arch && inputs.mac_runner && inputs.mac_runner != 'native' && inputs.mac_runner || matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Check out git repository
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
-          ref: ${{ env.RELEASE_TAG }}
-
-      - name: Get npm cache directory
-        shell: pwsh
-        run: echo "NPM_CACHE=$(npm config get cache)" >> $env:GITHUB_ENV
-
-      - name: Setup Node Env
-        uses: ./.github/actions/setup
-
-      - name: Build src code
-        run: npm run build
-
-      - name: Build Windows packages
-        run: |
-          node build-config/build-pack.js target=win arch=x64 type=green publish=never
-          node build-config/build-pack.js target=win arch=arm64 type=green publish=never
-          node build-config/build-pack.js target=win arch=x64 type=setup publish=never
-          node build-config/build-pack.js target=win arch=arm64 type=setup publish=never
-
-      - name: Upload Windows packages
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
-        run: |
-          Get-ChildItem build -File |
-            Where-Object { $_.Extension -in @('.exe', '.7z', '.blockmap') } |
-            ForEach-Object { gh release upload "$env:RELEASE_TAG" $_.FullName --clobber }
-
-  Windows_7:
-    name: Windows 7
-    runs-on: windows-latest
-    needs: Draft
-    steps:
-      - name: Check out git repository
-        uses: actions/checkout@v6
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
         with:
-          ref: ${{ env.RELEASE_TAG }}
-
-      - name: Get npm cache directory
-        shell: pwsh
-        run: echo "NPM_CACHE=$(npm config get cache)" >> $env:GITHUB_ENV
-
-      - name: Setup Node Env
-        uses: ./.github/actions/setup
-
-      - name: Prepare win7 undici env
+          node-version: '22'
+          cache: npm
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y rpm libarchive-tools
+      - run: npm ci
+      - if: matrix.target == 'Windows-7'
         run: |
           npm install undici@5
-          Set-Content -Path .\src\common\utils\request.ts -Value "export * from './request_node16'"
-
-      - name: Build src code
-        env:
-          BUILD_WIN7: true
-        run: npm run build
-
-      - name: Prepare win7 electron env
+          echo "export * from './request_node16'" > src/common/utils/request.ts
+          echo "BUILD_WIN7=true" >> "$GITHUB_ENV"
+      - run: npm run build
+      - name: Package Windows
+        if: matrix.target == 'Windows'
+        run: |
+          npm run pack:win:7z:x64
+          npm run pack:win:7z:arm64
+          npm run pack:win:setup:arm64
+          npm run pack:win:setup:x64
+      - name: Package Windows 7
+        if: matrix.target == 'Windows-7'
         run: |
           npm install electron@22 better-sqlite3@12
-          pip.exe install setuptools
-
-      - name: Build Windows 7 packages
-        run: |
-          node build-config/build-pack.js target=win arch=x64 type=win7_setup publish=never
-          node build-config/build-pack.js target=win arch=x64 type=win7_green publish=never
-          node build-config/build-pack.js target=win arch=x86 type=win7_green publish=never
-
-      - name: Upload Windows 7 packages
+          python -m pip install setuptools
+          npm run pack:win7:setup:x64
+          npm run pack:win7:7z:x64
+          npm run pack:win7:7z:x86
+      - name: Package and verify macOS
+        if: runner.os == 'macOS'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
-          Get-ChildItem build -File |
-            Where-Object { $_.Extension -in @('.exe', '.7z', '.blockmap') } |
-            ForEach-Object { gh release upload "$env:RELEASE_TAG" $_.FullName --clobber }
-
-  Mac:
-    name: macOS
-    runs-on: macos-latest
-    needs: Draft
-    steps:
-      - name: Check out git repository
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-
-      - name: Get npm cache directory
-        shell: bash
-        run: echo "NPM_CACHE=$(npm config get cache)" >> "$GITHUB_ENV"
-
-      - name: Setup Node Env
-        uses: ./.github/actions/setup
-
-      - name: Build src code
-        run: npm run build
-
-      - name: Build macOS disk images
+          # Ad-hoc signing is required for Apple Silicon without a Developer ID.
+          sed -i '' "s/^  mac: {$/  mac: { identity: '-', hardenedRuntime: false,/" build-config/build-pack.js
+          node build-config/build-pack.js target=mac arch="$TARGET_ARCH" type=dmg publish=never
+          apps=(build/mac*/"WT Music.app")
+          app="${apps[0]}"
+          codesign --verify --deep --strict "$app"
+          arch="$TARGET_ARCH"
+          if [[ "$arch" == x64 ]]; then arch=x86_64; fi
+          lipo -verify_arch "$arch" "$app/Contents/MacOS/WT Music"
+          node - "$app" <<'NODE'
+          const asar = require('@electron/asar')
+          const file = 'node_modules/better-sqlite3/build/Release/better_sqlite3.node'
+          require('node:fs').writeFileSync('sqlite.node', asar.extractFile(process.argv[2] + '/Contents/Resources/app.asar', file))
+          NODE
+          lipo -verify_arch "$arch" sqlite.node
+          hdiutil verify build/*.dmg
+      - name: Package Linux
+        if: runner.os == 'Linux'
         run: |
-          node build-config/build-pack.js target=mac arch=x64 type=dmg publish=never
-          node build-config/build-pack.js target=mac arch=arm64 type=dmg publish=never
-
-      - name: Upload macOS packages
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$RELEASE_TAG" build/*.dmg --clobber
-
-  Linux:
-    name: Linux
-    runs-on: ubuntu-latest
-    needs: Draft
-    steps:
-      - name: Install package
-        run: sudo apt-get update && sudo apt-get install -y rpm libarchive-tools
-
-      - name: Check out git repository
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-
-      - name: Get npm cache directory
-        shell: bash
-        run: echo "NPM_CACHE=$(npm config get cache)" >> "$GITHUB_ENV"
-
-      - name: Setup Node Env
-        uses: ./.github/actions/setup
-
-      - name: Build src code
-        run: npm run build
-
-      - name: Build Linux packages
+          npm run pack:linux:deb
+          npm run pack:linux:appImage
+          npm run pack:linux:rpm
+          npm run pack:linux:pacman
+      - name: Stage distributable files only
         run: |
-          node build-config/build-pack.js target=linux arch=x64 type=deb publish=never
-          node build-config/build-pack.js target=linux arch=arm64 type=deb publish=never
-          node build-config/build-pack.js target=linux arch=armv7l type=deb publish=never
-          node build-config/build-pack.js target=linux arch=x64 type=appImage publish=never
-          node build-config/build-pack.js target=linux arch=x64 type=rpm publish=never
-          node build-config/build-pack.js target=linux arch=x64 type=pacman publish=never
-
-      - name: Upload Linux packages
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          find build -maxdepth 1 -type f -print0 | while IFS= read -r -d '' file; do
-            gh release upload "$RELEASE_TAG" "$file" --clobber
+          mkdir packages
+          shopt -s nullglob
+          for file in build/*.{exe,exe.blockmap,7z,dmg,deb,AppImage,rpm,pacman}; do
+            name=$(basename "$file")
+            mv "$file" "packages/${name// /-}"
           done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.target }}
+          path: packages/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
 
-  Publish:
-    name: Publish release
+  publish:
+    name: Verify packages and publish
+    needs: [prepare, build]
     runs-on: ubuntu-latest
-    needs: [Windows, Windows_7, Mac, Linux]
+    permissions:
+      contents: write
     steps:
-      - name: Publish release
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: packages
+      - name: Check release inventory and upload missing packages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "$RELEASE_TAG" --draft=false --latest
+          RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: node .github/scripts/release.cjs
