@@ -120,13 +120,13 @@ jobs:
           codesign --verify --deep --strict "$app"
           arch="$TARGET_ARCH"
           if [[ "$arch" == x64 ]]; then arch=x86_64; fi
-          lipo -verify_arch "$arch" "$app/Contents/MacOS/WT Music"
+          lipo "$app/Contents/MacOS/WT Music" -verify_arch "$arch"
           node - "$app" <<'NODE'
           const asar = require('@electron/asar')
           const file = 'node_modules/better-sqlite3/build/Release/better_sqlite3.node'
           require('node:fs').writeFileSync('sqlite.node', asar.extractFile(process.argv[2] + '/Contents/Resources/app.asar', file))
           NODE
-          lipo -verify_arch "$arch" sqlite.node
+          lipo sqlite.node -verify_arch "$arch"
           hdiutil verify build/*.dmg
       - name: Package Linux
         if: runner.os == 'Linux'
